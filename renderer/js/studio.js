@@ -38,8 +38,8 @@ const Studio = {
     const hint = el('sd-model-hint');
     if (!m) { hint.textContent = ''; return; }
     hint.innerHTML = esc(m.desc) + '<br>' + (m.installed
-      ? '✔ Installed · ' + fmtSize(m.size)
-      : '⬇ Not downloaded yet — go to the <b>Models</b> tab to download it');
+      ? icon('check') + ' Installed · ' + fmtSize(m.size)
+      : icon('down') + ' Not downloaded yet — go to the <b>Models</b> tab to download it');
     if (m.installed && m.defaults) {
       el('sd-width').value = m.defaults.width;
       el('sd-height').value = m.defaults.height;
@@ -70,7 +70,7 @@ const Studio = {
     el('sd-engine-status').textContent = 'Loading ' + m.name + '… (big models take a minute)';
     const r = await window.api.startSD(m);
     el('btn-sd-load').disabled = false;
-    if (r.ok) toast(m.name + ' loaded — Vulkan iGPU will be used automatically if available', 'ok');
+    if (r.ok) toast(m.name + ' loaded — your GPU is used automatically', 'ok');
     else toast('Engine failed: ' + r.error, 'err');
     this.renderEngineStatus();
     return r.ok;
@@ -86,12 +86,12 @@ const Studio = {
       const backend = settings.sdBackend === 'cpu' ? 'CPU' : 'Vulkan iGPU (auto)';
       box.innerHTML = '<b>' + esc(st.model.name) + '</b> loaded · backend: ' + backend +
         '<br>Model stays warm in memory — generate as many images as you like.';
-      btn.textContent = '⏹ Stop engine';
+      btn.innerHTML = icon('stop') + '<span>Stop engine</span>';
       btn.className = 'btn btn-block btn-danger';
     } else {
       box.className = 'engine-status';
       box.textContent = 'Engine is off. Load a model to start generating.';
-      btn.textContent = '▶ Load engine';
+      btn.innerHTML = icon('play') + '<span>Load engine</span>';
       btn.className = 'btn btn-primary btn-block';
     }
     window.App.updateBadges();
@@ -123,7 +123,7 @@ const Studio = {
 
     this.generating = true;
     el('btn-generate').disabled = true;
-    el('btn-generate').textContent = '⏳ Generating…';
+    el('btn-generate').innerHTML = '<svg class="ico spin"><use href="#i-refresh"/></svg><span>Generating…</span>';
     const prog = el('sd-progress');
     prog.innerHTML = 'Submitting job…';
 
@@ -140,7 +140,7 @@ const Studio = {
   resetGen() {
     this.generating = false;
     el('btn-generate').disabled = false;
-    el('btn-generate').textContent = '✨ Generate';
+    el('btn-generate').innerHTML = icon('spark') + '<span>Generate</span>';
   },
 
   async pollJob(jobId, params) {
@@ -151,13 +151,19 @@ const Studio = {
       const r = await window.api.sdJob(jobId);
       if (!r.ok || !r.job) { clearInterval(this.pollTimer); this.resetGen(); prog.textContent = ''; return; }
       const j = r.job;
+      const p = j.progress || {};
+      const pct = (p.total && p.completed != null) ? Math.min(100, Math.round((p.completed / p.total) * 100)) : Math.min(95, ticks * 4);
+      const stageName = { queued: 'Queued', waiting: 'Waiting', preparing: 'Preparing', conditioning: 'Encoding prompt', sampling: 'Painting', vae_decode: 'Decoding', upscaling: 'Upscaling', encoding: 'Saving' }[p.stage] || 'Working';
       if (j.status === 'queued') prog.innerHTML = 'Queued… (position ' + (j.queue_position || 0) + ')';
-      else if (j.status === 'generating') prog.innerHTML = 'Painting… <div class="pbar"><div style="width:' + Math.min(95, ticks * 4) + '%"></div></div>';
+      else if (j.status === 'generating')
+        prog.innerHTML = stageName + '… <div class="pbar"><div style="width:' + pct + '%"></div></div>'
+          + (p.total && p.completed != null ? '<small class="sd-step-hint">' + p.completed + ' / ' + p.total + (p.unit === 'steps' ? ' steps' : '') + '</small>' : '');
       else if (j.status === 'failed') {
         clearInterval(this.pollTimer);
         this.resetGen();
         prog.textContent = '';
-        toast('Generation failed: ' + (j.error_message || j.error_code || 'unknown'), 'err');
+        const err = j.error || {};
+        toast('Generation failed: ' + (err.message || err.code || j.error_message || j.error_code || 'unknown'), 'err');
       } else if (j.status === 'cancelled') {
         clearInterval(this.pollTimer); this.resetGen(); prog.textContent = 'Cancelled.';
       } else if (j.status === 'completed') {
@@ -166,7 +172,7 @@ const Studio = {
         this.resetGen();
         this.showResults(j, params);
       }
-      if (ticks > 1200) { clearInterval(this.pollTimer); this.resetGen(); }
+      if (ticks > 2400) { clearInterval(this.pollTimer); this.resetGen(); }
     }, 1000);
   },
 
@@ -189,9 +195,9 @@ const Studio = {
       const meta = h('div', 'meta',
         '<span>' + (params.width + '×' + params.height) + ' · ' + params.steps + ' steps · seed ' + seed + '</span>');
       const acts = h('div', 'acts');
-      const save = h('button', '', '📂'); save.title = 'Show in folder';
+      const save = h('button', '', icon('folder-open')); save.title = 'Show in folder';
       save.onclick = () => window.api.openPath(saved.path);
-      const reuse = h('button', '', '🔁'); reuse.title = 'Reuse seed';
+      const reuse = h('button', '', icon('refresh')); reuse.title = 'Reuse seed';
       reuse.onclick = () => { el('sd-seed').value = seed; toast('Seed copied to the seed field'); };
       acts.appendChild(save); acts.appendChild(reuse);
       meta.appendChild(acts);

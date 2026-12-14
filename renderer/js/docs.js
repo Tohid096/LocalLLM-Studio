@@ -52,7 +52,7 @@ const Docs = {
     this.extracted = '';
     el('doc-stats').textContent = 'No document loaded.';
     el('btn-doc-extract').disabled = true;
-    el('btn-doc-extract').textContent = '📝 Extract text';
+    el('btn-doc-extract').innerHTML = icon('text') + '<span>Extract text</span>';
     el('btn-doc-summarize').disabled = true;
     el('doc-extracted').textContent = '';
     el('docs-viewer').innerHTML = '<div class="empty">Open a PDF, text or code file to read it here.<br><small>Extract its text and ask the AI about it in Chat.</small></div>';
@@ -68,7 +68,7 @@ const Docs = {
       this.extracted = '';
       el('doc-stats').textContent = this.fileName + ' — ' + this.pdfDoc.numPages + ' pages';
       el('btn-doc-extract').disabled = false;
-      el('btn-doc-extract').textContent = '📝 Extract text';
+      el('btn-doc-extract').innerHTML = icon('text') + '<span>Extract text</span>';
       el('btn-doc-summarize').disabled = false;
       el('doc-extracted').textContent = '';
       const viewer = el('docs-viewer');
@@ -103,7 +103,7 @@ const Docs = {
     this.extracted = text;
     el('doc-stats').textContent = this.fileName + ' — ' + text.length.toLocaleString() + ' characters';
     el('btn-doc-extract').disabled = true;
-    el('btn-doc-extract').textContent = '✔ Text loaded';
+    el('btn-doc-extract').innerHTML = icon('check') + '<span>Text loaded</span>';
     el('btn-doc-summarize').disabled = false;
     el('doc-extracted').textContent = '';
     const viewer = el('docs-viewer');
@@ -146,20 +146,20 @@ const Docs = {
     if (!this.pdfDoc) return;
     const btn = el('btn-doc-extract');
     btn.disabled = true;
-    btn.textContent = '⏳ Extracting…';
+    btn.innerHTML = '<svg class="ico spin"><use href="#i-refresh"/></svg><span>Extracting…</span>';
     const text = await this.extractPdfText(this.rawBuf.slice());
     this.extracted = text;
     if (!text || text.replace(/\s/g, '').length < 40) {
       el('doc-extracted').textContent = '';
       el('doc-stats').textContent = this.fileName + ' — no text layer found';
-      btn.textContent = '📝 Extract text';
+      btn.innerHTML = icon('text') + '<span>Extract text</span>';
       btn.disabled = false;
       toast('This PDF has no extractable text (scanned images). Export its pages as images and attach them in Chat with a vision model.', 'err');
       return;
     }
     el('doc-extracted').textContent = text.slice(0, 3000) + (text.length > 3000 ? '\n… (' + text.length.toLocaleString() + ' chars total)' : '');
     el('doc-stats').textContent = this.fileName + ' — extracted ' + text.length.toLocaleString() + ' characters';
-    btn.textContent = '✔ Extracted';
+    btn.innerHTML = icon('check') + '<span>Extracted</span>';
     toast('Text extracted — now “Ask AI about this document”', 'ok');
   },
 

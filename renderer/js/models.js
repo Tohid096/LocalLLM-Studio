@@ -17,9 +17,10 @@ const Models = {
     box.innerHTML = '';
 
     const cats = [
-      { key: 'chat', title: '💬 Chat models' },
-      { key: 'vision', title: '👁 Vision models (VLM — read images & screenshots)' },
-      { key: 'image', title: '🎨 Image generation models' }
+      { key: 'chat', title: icon('chat') + ' Chat models' },
+      { key: 'vision', title: icon('eye') + ' Vision — Mirage engine + VLM models (read images &amp; screenshots)' },
+      { key: 'image', title: icon('palette') + ' Image generation models' },
+      { key: 'security', title: icon('shield') + ' Uncensored &amp; Security Research — no built-in guardrails, for authorized use only' }
     ];
     for (const cat of cats) {
       box.appendChild(h('div', 'model-cat', cat.title));
@@ -29,7 +30,7 @@ const Models = {
     }
 
     if ((list.custom || []).length) {
-      box.appendChild(h('div', 'model-cat', '📁 Your local models'));
+      box.appendChild(h('div', 'model-cat', icon('folder') + ' Your local models'));
       const grid = h('div', 'model-grid');
       for (const m of list.custom) grid.appendChild(this.customCard(m));
       box.appendChild(grid);
@@ -37,22 +38,28 @@ const Models = {
   },
 
   card(m) {
+    const cactus = m.kind === 'cactus';
     const c = h('div', 'model-card' + (m.installed ? ' installed' : ''));
     const head = h('div', 'model-head');
-    head.appendChild(h('div', 'model-name', esc(m.name)));
+    head.appendChild(h('div', 'model-name', esc(m.name) + (cactus && m.installed ? ' · ready' : '')));
     const tags = h('div', 'model-tags');
-    if (m.recommended) tags.appendChild(h('span', 'chip star', '★ recommended'));
     if (m.quant) tags.appendChild(h('span', 'chip', esc(m.quant)));
     tags.appendChild(h('span', 'chip', fmtSize(m.size)));
     if (m.ctx) tags.appendChild(h('span', 'chip', (m.ctx / 1024) + 'K ctx'));
-    if (m.category === 'vision') tags.appendChild(h('span', 'chip warn', 'vision · mmproj included'));
-    if (m.installed) tags.appendChild(h('span', 'chip good', '✔ installed'));
+    if (cactus) {
+      tags.appendChild(h('span', 'chip warn', 'built-in engine · gives every LLM vision'));
+    } else if (m.category === 'vision') {
+      tags.appendChild(h('span', 'chip warn', 'vision · mmproj included'));
+    } else if (m.category === 'security') {
+      tags.appendChild(h('span', 'chip danger', 'uncensored'));
+    }
     head.appendChild(tags);
     c.appendChild(head);
     c.appendChild(h('div', 'model-desc', esc(m.desc)));
+    if (m.securityNote) c.appendChild(h('div', 'model-security-note', icon('alert') + esc(m.securityNote)));
 
     const foot = h('div', 'model-foot');
-    const btn = h('button', 'btn ' + (m.installed ? '' : 'btn-primary'), m.installed ? '🗑 Remove' : '⬇ Download');
+    const btn = h('button', 'btn ' + (m.installed ? '' : 'btn-primary'), (m.installed ? icon('trash') + '<span>Remove</span>' : icon('down') + '<span>Download</span>'));
     btn.style.flex = '1';
     btn.onclick = () => m.installed ? this.remove(m) : this.download(m);
     foot.appendChild(btn);
@@ -63,7 +70,7 @@ const Models = {
         foot.appendChild(h('span', 'dl-state', pct + '%'));
       }
     } else {
-      foot.appendChild(h('span', 'dl-state ok-green', '✔ ready'));
+      foot.appendChild(h('span', 'dl-state ok-green', icon('check') + 'ready'));
     }
     c.appendChild(foot);
 
@@ -78,7 +85,7 @@ const Models = {
   customCard(m) {
     const c = h('div', 'model-card installed');
     const head = h('div', 'model-head');
-    head.appendChild(h('div', 'model-name', esc(m.name) + (m.category === 'vision' ? ' 👁' : '')));
+    head.appendChild(h('div', 'model-name', esc(m.name) + (m.category === 'vision' ? ' · vision' : '')));
     const tags = h('div', 'model-tags');
     tags.appendChild(h('span', 'chip', esc(m.arch || 'gguf')));
     if (m.sizeLabel) tags.appendChild(h('span', 'chip', esc(m.sizeLabel)));
@@ -90,12 +97,12 @@ const Models = {
 
     const foot = h('div', 'model-foot');
     if (m.needsMmproj && !m.mmprojFile) {
-      const mm = h('button', 'btn', '🔗 Pick mmproj');
+      const mm = h('button', 'btn', icon('clip') + '<span>Pick mmproj</span>');
       mm.style.flex = '1';
       mm.onclick = () => this.pickMmproj(m);
       foot.appendChild(mm);
     }
-    const del = h('button', 'btn btn-danger', 'Remove');
+    const del = h('button', 'btn btn-danger', icon('trash') + '<span>Remove</span>');
     del.style.flex = '1';
     del.onclick = async () => { await window.api.deleteModel(m.id); window.dispatchEvent(new Event('models-changed')); this.render(); };
     foot.appendChild(del);

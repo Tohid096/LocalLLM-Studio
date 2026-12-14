@@ -13,10 +13,10 @@ SD_DIR="$ROOT/engines/sd"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-LLAMA_PINNED_TAG="b12020"
-LLAMA_PINNED_ASSET="llama-b12020-bin-win-vulkan-x64.zip"
-SD_PINNED_TAG="master-1030-0a06712"
-SD_PINNED_ASSET="sd-master-0a06712-bin-win-vulkan-x64.zip"
+LLAMA_PINNED_TAG="b12774"
+LLAMA_PINNED_ASSET="llama-b12774-bin-win-vulkan-x64.zip"
+SD_PINNED_TAG="master-1147-3b0426f"
+SD_PINNED_ASSET="sd-master-3b0426f-bin-win-vulkan-x64.zip"
 
 # NOTE: the *Windows* zips are fetched even on Linux so the folder layout
 # matches what electron-builder packs. To run the engines natively on Linux,

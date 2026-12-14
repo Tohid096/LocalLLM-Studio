@@ -1,29 +1,31 @@
 // Chat tab: conversations, streaming responses, image attach (VLM), doc/code context
-// v2.2.1:
-//  - messages use the FULL chat width (no more 60% column after formatting kicks in)
-//  - streaming markdown re-render throttled to ~10 fps (smooth on long code answers)
-//  - rendered HTML is cached per message: finishing a reply no longer re-highlights the whole chat
-//  - speed line (tok/s · seconds) under each finished answer
-// v2.2.0:
-//  - prompt is auto-fitted to the model context (oldest turns dropped, docs budgeted) so
-//    "request exceeds context" errors disappear instead of killing the reply
-//  - Continue button: finishes a truncated answer WITHOUT starting over
-//  - Regenerate replaces only the last answer (no full restart)
-//  - code blocks are syntax highlighted with a Copy button
-//  - image attach warns when the model has no vision projector
+// v4.5.0: full markdown final render (syntax highlighting + KaTeX math),
+//        longer agent runs, better defaults.
+// v4.4.1: hotfix - TLS backend for downloads. v4.4.0: throttled token rendering (smooth on long code answers), tok/s stats,
+//        copy buttons on code blocks, Agent mode (tool loop), Vision Bridge notes,
+//        project-scoped chats.
 const Chat = {
   models: [],           // all usable chat/vision models (installed + custom)
-  conversations: [],    // [{id, title, messages: [{role, content, images:[dataUrl], docs:[{name,text}], finish}]}]
+  conversations: [],    // [{id, title, projectId, messages: [...]}]
   current: null,
   attachedImages: [],   // [{name, dataUrl}]
   attachedDocs: [],     // [{name, text}] - documents & code files as context
   generating: false,
   streamingBubble: null,
+  agentMode: false,
+  agentTrail: [],       // events of the running (or last) agent turn
+  tokenCount: 0,
+  firstTokenAt: 0,
+  sendStartedAt: 0,
+  lastFlushAt: 0,
+  flushTimer: null,
+  lastToolCard: null,
   pinnedToBottom: true,
-  _mdCache: new WeakMap(),   // message object -> { src, html } rendered-markdown cache
 
   async init() {
     this.listenTokens();
+    this.listenAgent();
+    this.listenVisionBridge();
     el('btn-new-chat').onclick = () => this.newChat();
     el('btn-send').onclick = () => this.send();
     el('btn-stop').onclick = () => this.stop();
@@ -34,59 +36,116 @@ const Chat = {
     el('file-doc').addEventListener('change', (e) => this.onPickDocs(e));
     el('btn-chat-model').onclick = () => this.toggleModel();
     el('chat-model-select').onchange = () => this.updateChip();
-    // message action buttons (copy / regenerate / continue) - delegated
-    el('messages').addEventListener('click', (e) => {
-      const btn = e.target.closest('.msg-act');
-      if (!btn) return;
-      const act = btn.dataset.act;
-      if (act === 'copy') return this.copyMessage(btn);
-      if (act === 'regen') return this.regenerate();
-      if (act === 'continue') return this.continueLast();
-    });
+    el('btn-agent').onclick = () => this.toggleAgent();
+    this.agentMode = localStorage.getItem('llm-agent-mode') === '1';
+    this.syncAgentButton();
     // stop autoscroll from hijacking the reading position
     el('messages').addEventListener('scroll', () => {
       const b = el('messages');
       this.pinnedToBottom = (b.scrollHeight - b.scrollTop - b.clientHeight) < 80;
     });
-    this.pinnedToBottom = true;
     this.conversations = JSON.parse(localStorage.getItem('llm-chats') || '[]');
     this.renderChatList();
     if (!this.conversations.length) this.newChat();
     else this.openChat(this.conversations[0].id);
     this.refreshModels();
     window.addEventListener('models-changed', () => this.refreshModels());
+    window.addEventListener('projects-changed', () => this.renderChatList());
+  },
+
+  toggleAgent() {
+    this.agentMode = !this.agentMode;
+    localStorage.setItem('llm-agent-mode', this.agentMode ? '1' : '0');
+    this.syncAgentButton();
+    toast(this.agentMode
+      ? 'Agent mode ON — the model can list, read, write and search files in your project folder. Use it for real tasks.'
+      : 'Agent mode off', this.agentMode ? 'ok' : '');
+  },
+
+  syncAgentButton() {
+    const b = el('btn-agent');
+    if (!b) return;
+    b.classList.toggle('on', this.agentMode);
+    b.title = this.agentMode
+      ? 'Agent mode is ON. Turn it off for plain conversation.'
+      : 'Agent mode: the model can list, read, write and search files in your project folder to complete the task step by step';
   },
 
   listenTokens() {
-    // throttle live re-renders to ~10 fps: mdToHtml() on every frame is the single
-    // biggest renderer CPU cost on long answers, and 90 ms is still fluid to read
-    const RENDER_MS = 90;
-    let pending = false;
-    let lastRender = 0;
     window.api.on('chat-token', (d) => {
+      if (!this.firstTokenAt) this.firstTokenAt = performance.now();
+      this.tokenCount++;
       const bub = this.streamingBubble;
-      if (!bub || !bub.isConnected) return;
-      bub.dataset.buf += d.text;
-      if (pending) return;
-      pending = true;
-      const wait = Math.max(0, RENDER_MS - (Date.now() - lastRender));
-      setTimeout(() => {
-        pending = false;
-        lastRender = Date.now();
-        const b = this.streamingBubble;
-        if (!b || !b.isConnected) return;
-        b.innerHTML = mdToHtml(b.dataset.buf, { live: true }) + '<span class="cursor"></span>';
-        this.scrollDown();
-      }, wait);
+      if (bub && bub.isConnected) {
+        bub.dataset.buf += d.text;
+        this.scheduleFlush();
+      }
     });
     window.api.on('llama-status', () => this.updateChip());
+  },
+
+  listenAgent() {
+    window.api.on('agent-event', (ev) => {
+      if (!ev || !ev.type) return;
+      this.agentTrail.push(ev);
+      const bub = this.streamingBubble;
+      if (!bub || !bub.isConnected) return;
+      const stepsBox = bub.querySelector('.agent-steps');
+      if (!stepsBox) return;
+      const card = this.renderAgentCard(ev);
+      if (card) stepsBox.appendChild(card);
+      this.scrollDown();
+    });
+  },
+
+  listenVisionBridge() {
+    window.api.on('vision-bridge', (d) => {
+      const note = el('bridge-note');
+      if (!note) return;
+      if (d.stage === 'progress') {
+        note.innerHTML = icon('eye') + ' Vision Bridge: describing image ' + (d.done + 1) + ' of ' + d.total + ' via ' + esc(d.model) + '…';
+      } else if (d.stage === 'done') {
+        note.innerHTML = icon('eye') + ' ' + d.count + ' image(s) described via ' + esc(d.model) + ' — the model can now "see" them.';
+      } else if (d.stage === 'error') {
+        note.innerHTML = icon('alert') + ' Vision Bridge: ' + esc(d.error);
+      }
+    });
+  },
+
+  // cheap streaming HTML: escape + newlines; full markdown happens once, at the end
+  streamToHtml(buf) {
+    let s = esc(buf);
+    s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+    s = s.replace(/\n/g, '<br>');
+    return s;
+  },
+
+  scheduleFlush() {
+    if (this.flushTimer) return;
+    const wait = Math.max(0, 60 - (performance.now() - (this.lastFlushAt || 0)));
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      this.lastFlushAt = performance.now();
+      const bub = this.streamingBubble;
+      if (bub && bub.isConnected && bub.dataset.buf) {
+        const answer = bub.querySelector('.answer');
+        if (answer) {
+          answer.innerHTML = this.streamToHtml(bub.dataset.buf);
+        } else {
+          bub.innerHTML = this.streamToHtml(bub.dataset.buf) + '<span class="cursor"></span>';
+        }
+        this.scrollDown();
+      }
+    }, wait);
   },
 
   async refreshModels() {
     const list = await window.api.modelsList();
     const models = [
       ...list.chat.filter(m => m.installed),
-      ...list.vision.filter(m => m.installed),
+      ...list.vision.filter(m => m.installed && m.kind !== 'cactus'), // Mirage is a bridge engine, not a chat model
+      ...(list.security || []).filter(m => m.installed), // uncensored / offsec models load like any chat model
       ...(list.custom || [])
     ];
     this.models = models;
@@ -96,7 +155,7 @@ const Chat = {
     for (const m of models) {
       const o = document.createElement('option');
       o.value = m.id;
-      const vTag = m.category === 'vision' ? ' 👁' : '';
+      const vTag = m.category === 'vision' ? ' · vision' : (m.category === 'security' ? ' · security' : '');
       o.textContent = (m.name || m.id) + vTag;
       sel.appendChild(o);
     }
@@ -120,18 +179,17 @@ const Chat = {
     const chip = el('chat-model-chip');
     const st = await window.api.llamaStatus();
     if (st.running && st.model && st.model.id === (m && m.id)) {
-      const gpu = st.ngl === 0 ? ' · CPU' : (st.ngl != null && st.ngl < 99 ? ' · ' + st.ngl + ' GPU layers' : '');
-      chip.textContent = 'running' + (st.hasMmproj ? ' · vision ready' : '') + (st.ctx ? ' · ' + (st.ctx / 1024).toFixed(0) + 'K ctx' : '') + gpu;
+      chip.textContent = 'running' + (st.hasMmproj ? ' · vision ready' : ' · vision via bridge');
       chip.className = 'chip good';
-      el('btn-chat-model').textContent = '⏹';
+      el('btn-chat-model').innerHTML = icon('stop');
     } else if (st.running) {
       chip.textContent = 'another model is loaded';
       chip.className = 'chip warn';
-      el('btn-chat-model').textContent = '⏹';
+      el('btn-chat-model').innerHTML = icon('stop');
     } else {
       chip.textContent = m ? ('loaded: none · ' + (m.category === 'vision' ? 'vision model' : 'chat model')) : 'no model selected';
       chip.className = 'chip';
-      el('btn-chat-model').textContent = '⏻';
+      el('btn-chat-model').innerHTML = icon('power');
     }
   },
 
@@ -159,12 +217,7 @@ const Chat = {
     if (!opts.modelPath && m.sourcePath) opts.modelPath = m.sourcePath;
     const r = await window.api.startLLM(opts);
     if (r.ok) {
-      if (r.retried) {
-        // GPU ran out of memory and we fell back automatically
-        toast(m.name + ' ready — GPU memory was tight, so ' + (r.ngl === 0 ? 'it runs on the CPU' : r.ngl + ' of its layers run on the iGPU') + '. It still works; use a smaller quant or close GPU apps for full speed.', '');
-      } else {
-        toast(m.name + ' ready' + (m.category === 'vision' ? ' — attach images! 🖼' : ''), 'ok');
-      }
+      toast(m.name + ' ready' + (m.category === 'vision' ? ' — attach images!' : ''), 'ok');
     } else {
       toast('Load failed: ' + r.error, 'err');
     }
@@ -172,22 +225,13 @@ const Chat = {
     return r.ok;
   },
 
-  // make sure the engine is running the model the user selected (shared with Projects)
-  async ensureEngine() {
-    const st = await window.api.llamaStatus();
-    if (st.running && st.model && st.model.id === (this.currentModel() && this.currentModel().id)) return true;
-    const m = this.currentModel();
-    if (!m) { toast('Select a model first (Models tab → install → pick here)'); return false; }
-    if (st.running && st.model && st.model.id === m.id) return true;
-    return await this.loadModel(m);
-  },
-
   // ---------- conversations ----------
-  newChat() {
-    const c = { id: 'c' + Date.now(), title: 'New chat', messages: [], createdAt: Date.now() };
+  newChat(projectId) {
+    const c = { id: 'c' + Date.now(), title: 'New chat', projectId: projectId || null, messages: [], createdAt: Date.now() };
     this.conversations.unshift(c);
     this.openChat(c.id);
     this.save();
+    return c;
   },
   openChat(id) {
     this.current = id;
@@ -218,12 +262,24 @@ const Chat = {
   renderChatList() {
     const list = el('chat-list');
     list.innerHTML = '';
-    for (const c of this.conversations) {
-      const item = h('div', 'chat-item' + (c.id === this.current ? ' active' : ''), esc(c.title || 'New chat'));
-      item.onclick = () => this.openChat(c.id);
-      item.oncontextmenu = (e) => { e.preventDefault(); this.deleteChat(c.id); };
-      list.appendChild(item);
+    const withProject = this.conversations.filter(c => c.projectId);
+    const without = this.conversations.filter(c => !c.projectId);
+    if (withProject.length) {
+      list.appendChild(h('div', 'chat-group', 'Projects'));
+      for (const c of withProject) list.appendChild(this.chatItem(c));
     }
+    if (without.length) {
+      list.appendChild(h('div', 'chat-group', 'Chats'));
+      for (const c of without) list.appendChild(this.chatItem(c));
+    }
+  },
+  chatItem(c) {
+    const proj = (window.Projects) ? Projects.byId(c.projectId) : null;
+    const label = (proj ? icon('folder') : '') + esc(c.title || 'New chat');
+    const item = h('div', 'chat-item' + (c.id === this.current ? ' active' : ''), label);
+    item.onclick = () => this.openChat(c.id);
+    item.oncontextmenu = (e) => { e.preventDefault(); this.deleteChat(c.id); };
+    return item;
   },
   conv() { return this.conversations.find(c => c.id === this.current); },
 
@@ -233,30 +289,32 @@ const Chat = {
     const c = this.conv();
     if (!c) return;
     if (!c.messages.length) {
-      box.appendChild(h('div', 'empty', 'Start chatting!<br><small>Install a model in the Models tab, press ⏻ to load it, then type below.<br>Vision models 👁 read images; 📎 attaches documents & code files.</small>'));
+      box.appendChild(h('div', 'empty', 'Start chatting!<br><small>Install a model in the Models tab, press the power button to load it, then type below.<br>Vision models read images — or attach images to ANY model: the <b>Vision Bridge</b> describes them for it.<br>Agent mode lets the model work with files in your project folder.</small>'));
       return;
     }
     for (const m of c.messages) this.renderMsg(m);
     this.scrollDown(true);
   },
 
-  // rendered markdown with per-message caching: a redraw after generation only
-  // highlights NEW content instead of re-parsing the whole conversation
-  renderedHtml(m) {
-    const c = this._mdCache.get(m);
-    if (c && c.src === m.content) return c.html;
-    const html = mdToHtml(m.content || '');
-    this._mdCache.set(m, { src: m.content, html });
-    return html;
+  statsLine(stats, agent) {
+    if (!stats && !agent) return '';
+    const bits = [];
+    if (agent && agent.length) {
+      const calls = agent.filter(e => e.type === 'tool_call').length;
+      bits.push('agent · ' + (stats && stats.steps ? stats.steps + ' steps' : '') + (calls ? ' · ' + calls + ' tool call' + (calls > 1 ? 's' : '') : ''));
+    } else if (stats) {
+      if (stats.tokens) bits.push(stats.tokens + ' tokens');
+      if (stats.tps) bits.push(stats.tps + ' tok/s');
+      if (stats.firstMs) bits.push('first token ' + Math.max(1, Math.round(stats.firstMs / 1000)) + 's');
+    }
+    if (stats && stats.ms) bits.push(Math.max(1, Math.round(stats.ms / 1000)) + 's total');
+    return bits.length ? '<div class="stats-line">' + esc(bits.join(' · ')) + '</div>' : '';
   },
 
-  // returns the bubble element (streaming writes into it)
-  renderMsg(m, opts = {}) {
+  renderMsg(m) {
     const box = el('messages');
     const div = h('div', 'msg ' + (m.role === 'user' ? 'user' : 'ai'));
-    const av = h('div', 'avatar', m.role === 'user' ? '🧑' : '✦');
-    // body column: keeps the bubble at FULL row width and holds the footer row
-    const body = h('div', 'msg-body');
+    const av = h('div', 'avatar', m.role === 'user' ? icon('user') : (m.agent ? icon('bot') : icon('spark')));
     const bub = h('div', 'bubble');
     for (const img of (m.images || [])) {
       const im = document.createElement('img');
@@ -264,52 +322,20 @@ const Chat = {
       bub.appendChild(im);
     }
     for (const d of (m.docs || [])) {
-      bub.appendChild(h('div', 'doc-chip', '📄 ' + esc(d.name)));
+      bub.appendChild(h('div', 'doc-chip', icon('doc') + esc(d.name)));
     }
-    if (m.stopped) bub.appendChild(h('div', 'stopped-note', '⏹ ' + (m.stopNote || 'stopped by user — partial reply kept').replace(/^(⏹|⚠️|⏳)\s*/, '')));
-    if (m.finish === 'length' && !m.error) bub.appendChild(h('div', 'stopped-note warn-note', '⏳ hit the Max-new-tokens limit — press ▶ Continue to finish this answer (nothing is repeated), or raise “Max new tokens” in Settings → Generation'));
-    const span = h('span', 'md', opts.streaming ? '' : this.renderedHtml(m));
+    if (m.visionNote) bub.appendChild(h('div', 'bridge-done', icon('eye') + esc(m.visionNote)));
+    if (m.agent && m.agent.length) {
+      bub.appendChild(h('div', 'agent-steps', this.agentCardsHtml(m.agent)));
+    }
+    if (m.stopped) bub.appendChild(h('div', 'stopped-note', icon('stop') + ' stopped by user — partial reply kept'));
+    const span = h('span', '', m.role === 'user' ? mdToHtml(m.content) : mdToHtml(m.content || ''));
     bub.appendChild(span);
-    body.appendChild(bub);
-    div.appendChild(av); div.appendChild(body);
-
-    // footer row: speed meta (always visible) + per-message actions (on hover)
-    if (!opts.streaming) {
-      const foot = h('div', 'msg-foot');
-      if (m.role === 'assistant' && !m.error && m.meta) foot.appendChild(h('span', 'msg-meta', esc(m.meta)));
-      const acts = h('div', 'msg-acts');
-      if (m.role === 'assistant' && !m.error) {
-        acts.appendChild(this.actBtn('copy', '⧉ Copy', 'Copy the whole answer'));
-        const c = this.conv();
-        const isLast = c && c.messages[c.messages.length - 1] === m;
-        if (isLast) {
-          acts.appendChild(this.actBtn('regen', '↻ Regenerate', 'Replace this answer with a fresh one (keeps the conversation)'));
-          acts.appendChild(this.actBtn('continue', '▶ Continue', 'Finish this answer — continues from where it stopped, nothing is repeated'));
-        }
-      } else if (m.role === 'user') {
-        acts.appendChild(this.actBtn('copy', '⧉ Copy', 'Copy this message'));
-      }
-      if (acts.children.length) foot.appendChild(acts);
-      if (foot.children.length) body.appendChild(foot);
-    }
+    bub.insertAdjacentHTML('beforeend', this.statsLine(m.stats, m.agent));
+    div.appendChild(av); div.appendChild(bub);
     box.appendChild(div);
+    addCopyButtons(bub);
     return bub;
-  },
-  actBtn(act, label, title) {
-    const b = h('button', 'msg-act', esc(label));
-    b.dataset.act = act;
-    b.title = title || '';
-    return b;
-  },
-  copyMessage(btn) {
-    const msg = btn.closest('.msg');
-    const bubble = msg && msg.querySelector('.bubble .md');
-    if (!bubble) return;
-    copyText(bubble.textContent || '').then(() => {
-      const old = btn.textContent;
-      btn.textContent = '✓ Copied';
-      setTimeout(() => { btn.textContent = old; }, 1200);
-    });
   },
   // only force-scroll when the user is (or wants to be) at the bottom
   scrollDown(force) {
@@ -318,9 +344,59 @@ const Chat = {
     if (force || this.pinnedToBottom) b.scrollTop = b.scrollHeight;
   },
 
+  // ---------- agent rendering ----------
+  renderAgentCard(ev) {
+    if (ev.type === 'step') {
+      this.lastToolCard = null;
+      return h('div', 'agent-card step', icon('spark') + ' step ' + ev.n + (ev.max ? ' / ' + ev.max : '') + ' — thinking…');
+    }
+    if (ev.type === 'vision') {
+      return h('div', 'agent-card step', icon('eye') + ' ' + (ev.count || 0) + ' image(s) described via ' + esc(ev.model || 'vision model'));
+    }
+    if (ev.type === 'tool_call') {
+      const card = h('div', 'agent-card call');
+      card.appendChild(h('div', 'ac-head', icon('tool') + ' ' + esc(ev.name)));
+      card.appendChild(h('pre', 'ac-args', esc(prettyJson(ev.args))));
+      this.lastToolCard = card;
+      return card;
+    }
+    if (ev.type === 'tool_result' && this.lastToolCard) {
+      const res = h('div', 'ac-result ' + (ev.ok ? 'ok' : 'err'), (ev.ok ? '' : icon('alert') + ' ') + esc(ev.result || '') + (ev.ms ? ' <span class="ac-ms">' + ev.ms + ' ms</span>' : ''));
+      this.lastToolCard.appendChild(res);
+      return null;
+    }
+    if (ev.type === 'tool_result') {
+      const card = h('div', 'agent-card call');
+      card.appendChild(h('div', 'ac-head', icon('tool') + ' ' + esc(ev.name)));
+      card.appendChild(h('div', 'ac-result ' + (ev.ok ? 'ok' : 'err'), (ev.ok ? '' : icon('alert') + ' ') + esc(ev.result || '')));
+      return card;
+    }
+    return null;
+  },
+
+  agentCardsHtml(trail) {
+    // saved-message rendering: tool_call + tool_result events merge into one card
+    let html = '';
+    let pendingArgs = '';
+    for (const ev of trail) {
+      if (ev.type === 'step') {
+        html += '<div class="agent-card step">' + icon('spark') + ' step ' + esc(String(ev.n)) + (ev.max ? ' / ' + esc(String(ev.max)) : '') + '</div>';
+      } else if (ev.type === 'vision') {
+        html += '<div class="agent-card step">' + icon('eye') + ' ' + (ev.count || 0) + ' image(s) described via ' + esc(ev.model || 'vision model') + '</div>';
+      } else if (ev.type === 'tool_call') {
+        pendingArgs = prettyJson(ev.args);
+      } else if (ev.type === 'tool_result') {
+        html += '<div class="agent-card call"><div class="ac-head">' + icon('tool') + ' ' + esc(ev.name || '') + (ev.ms ? ' <span class="ac-ms">' + ev.ms + ' ms</span>' : '') + '</div>'
+          + (pendingArgs ? '<pre class="ac-args">' + esc(pendingArgs) + '</pre>' : '')
+          + '<div class="ac-result ' + (ev.ok ? 'ok' : 'err') + '">' + (ev.ok ? '' : icon('alert') + ' ') + esc(ev.result || '') + '</div></div>';
+        pendingArgs = '';
+      }
+    }
+    return html;
+  },
+
   // ---------- attachments ----------
   async onPickImages(e) {
-    const m = this.currentModel();
     for (const file of e.target.files) {
       try {
         const dataUrl = await this.fileToDataUrl(file);
@@ -330,9 +406,6 @@ const Chat = {
       }
     }
     e.target.value = '';
-    if (this.attachedImages.length && m && m.category !== 'vision' && !m.mmprojPath) {
-      toast('Heads-up: ' + (m.name || 'this model') + ' cannot see images. They will be mentioned but not viewed — pick a 👁 vision model from the dropdown for real image understanding.', '');
-    }
     this.renderAttachments();
   },
   async onPickDocs(e) {
@@ -415,79 +488,12 @@ const Chat = {
       strip.appendChild(pill);
     }
     for (const d of this.attachedDocs) {
-      const pill = h('div', 'attach-pill', '📄 ' + esc(d.name) + ' · ' + d.text.length.toLocaleString() + ' chars · ~' + estTokens(d.text).toLocaleString() + ' tok');
+      const pill = h('div', 'attach-pill', icon('doc') + '<span>' + esc(d.name) + ' · ' + d.text.length.toLocaleString() + ' chars</span>');
       const x = h('span', 'x', '✕');
       x.onclick = () => { this.attachedDocs = this.attachedDocs.filter(i => i !== d); this.renderAttachments(); };
       pill.appendChild(x);
       strip.appendChild(pill);
     }
-  },
-
-  // ---------- prompt building: fit the model's context, budget the docs ----------
-  // Returns { messages, trimmed, estPromptTokens }
-  buildApiMessages(c, opts = {}) {
-    const settings = opts.settings || { ctxSize: 8192, maxTokens: 2048, docContextChars: 16000, systemPrompt: '' };
-    const ctx = opts.ctx || settings.ctxSize || 8192;
-    const reserve = (settings.maxTokens || 2048) + 320;             // room for the answer + overhead
-    const budget = Math.max(512, Math.floor((ctx - reserve) * (opts.squeeze || 1))); // tokens the prompt may use
-    const docCapChars = Math.max(1000, parseInt(settings.docContextChars, 10) || 16000);
-
-    const hist = c.messages.filter(m => !m.error).slice(-60);
-    if (!hist.length) return { messages: [], trimmed: false, estPromptTokens: 0 };
-
-    // base cost of each message WITHOUT doc text (~700 tok per image for the vision encoder)
-    const base = hist.map(m => estTokens(m.content || '') + ((m.images || []).length) * 700);
-
-    // include messages newest → oldest, keeping ~45% of the budget free for attached docs
-    let used = 24;
-    let start = hist.length;
-    while (start > 0) {
-      const i = start - 1;
-      if (start < hist.length && used + base[i] > Math.floor(budget * 0.55)) break;
-      used += base[i];
-      start--;
-    }
-
-    // newest message that still carries documents gets the doc text
-    let docIdx = -1;
-    for (let i = hist.length - 1; i >= start; i--) if (hist[i].docs && hist[i].docs.length) { docIdx = i; break; }
-
-    // doc room: what is left of the budget (and never more than the user's setting)
-    const docRoomTokens = Math.max(0, budget - used - 80);
-    const docRoomChars = Math.min(docCapChars, Math.floor(docRoomTokens * 3.6));
-
-    const out = [];
-    let sysPrompt = settings.systemPrompt || '';
-    if (start > 0) sysPrompt += (sysPrompt ? '\n\n' : '') + '[Note: some older conversation turns were omitted automatically so the request fits the model context window.]';
-    if (sysPrompt) out.push({ role: 'system', content: sysPrompt });
-
-    for (let i = start; i < hist.length; i++) {
-      const msg = hist[i];
-      let content = msg.content || '';
-      if (msg.docs && msg.docs.length) {
-        if (i === docIdx) {
-          const per = Math.max(500, Math.floor(docRoomChars / msg.docs.length));
-          for (const d of msg.docs) {
-            const truncated = d.text.length > per;
-            const t = truncated ? d.text.slice(0, per) : d.text;
-            content += '\n\n[Attached document: ' + d.name + ']\n"""\n' + t + '\n"""'
-              + (truncated ? '\n[document truncated — showing the first ' + per.toLocaleString() + ' of ' + d.text.length.toLocaleString()
-                + ' characters; raise "Document context" in Settings → Generation for more]' : '');
-          }
-        } else {
-          const names = msg.docs.map(d => '"' + d.name + '"').join(', ');
-          content += '\n\n[Documents ' + names + ' were attached earlier and are omitted here to save context — refer to the latest attachment.]';
-        }
-      }
-      if ((msg.images || []).length) {
-        const parts = [{ type: 'text', text: content }];
-        for (const img of msg.images) parts.push({ type: 'image_url', image_url: { url: img } });
-        out.push({ role: msg.role, content: parts });
-      } else {
-        out.push({ role: msg.role, content });
-      }
-    }
-    return { messages: out, trimmed: start > 0, estPromptTokens: used };
   },
 
   // ---------- send / stop ----------
@@ -498,7 +504,18 @@ const Chat = {
     if (!text && !this.attachedImages.length && !this.attachedDocs.length) return;
     const c = this.conv();
     if (!c) return;
-    if (!(await this.ensureEngine())) return;
+
+    let st = await window.api.llamaStatus();
+    const m = this.currentModel();
+    if (!st.running) {
+      if (!m) { toast('Select a model first (Models tab → install → pick here)'); return; }
+      const ok = await this.loadModel(m);
+      if (!ok) return;
+    } else if (m && st.model && st.model.id !== m.id) {
+      // user switched model in dropdown: reload
+      const ok = await this.loadModel(m);
+      if (!ok) return;
+    }
 
     // keep the doc/code content ON the message - it is what the model will receive
     const userMsg = {
@@ -523,150 +540,179 @@ const Chat = {
     this.save();
     this.scrollDown(true);
 
-    await this.runGeneration(c);
-  },
-
-  // stream one assistant answer for the conversation as it stands now
-  async runGeneration(c) {
+    // build API messages (doc text really included, budgeted)
     const settings = await window.api.getSettings();
-    const st = await window.api.llamaStatus();
+    const budget = Math.max(1000, parseInt(settings.docContextChars, 10) || 12000);
+    const apiMessages = [];
+    if (settings.systemPrompt) apiMessages.push({ role: 'system', content: settings.systemPrompt });
+    const history = c.messages.slice(-20);
+    // the most recent message carrying documents gets the full budget
+    // (multi-turn Q&A keeps working: the doc stays in context on every turn)
+    let lastDocIdx = -1;
+    for (let i = history.length - 1; i >= 0; i--) if (history[i].docs && history[i].docs.length) { lastDocIdx = i; break; }
+    for (let i = 0; i < history.length; i++) {
+      const msg = history[i];
+      if (msg.error) continue; // never feed UI error text back to the model
+      const hasImages = (msg.images || []).length > 0;
+      let content = msg.content || '';
+      if (msg.docs && msg.docs.length) {
+        if (i === lastDocIdx) {
+          const per = Math.max(500, Math.floor(budget / msg.docs.length));
+          for (const d of msg.docs) {
+            const truncated = d.text.length > per;
+            const t = truncated ? d.text.slice(0, per) : d.text;
+            content += '\n\n[Attached document: ' + d.name + ']\n"""\n' + t + '\n"""'
+              + (truncated ? '\n[document truncated — showing the first ' + per.toLocaleString() + ' of ' + d.text.length.toLocaleString()
+                + ' characters; raise "Document context" in Settings → Generation for more]' : '');
+          }
+        } else {
+          const names = msg.docs.map(d => '"' + d.name + '"').join(', ');
+          content += '\n\n[Documents ' + names + ' were attached earlier and are omitted here to save context — refer to the latest attachment.]';
+        }
+      }
+      if (hasImages) {
+        const parts = [{ type: 'text', text: content }];
+        for (const img of msg.images) parts.push({ type: 'image_url', image_url: { url: img } });
+        apiMessages.push({ role: 'user', content: parts });
+      } else {
+        apiMessages.push({ role: msg.role, content });
+      }
+    }
 
-    let built = this.buildApiMessages(c, { settings, ctx: st.ctx });
-    if (built.trimmed) toast('Long conversation — older turns were trimmed automatically so it fits the model context.');
-
-    this.setGenerating(true);
-    const bub = this.renderMsg({ role: 'assistant', content: '' }, { streaming: true });
+    // streaming bubble + Stop button
+    this.generating = true;
+    this.pinnedToBottom = true;
+    this.tokenCount = 0;
+    this.firstTokenAt = 0;
+    this.sendStartedAt = performance.now();
+    this.agentTrail = [];
+    this.lastToolCard = null;
+    this.lastFlushAt = 0;
+    el('btn-send').disabled = true;
+    el('btn-send').style.display = 'none';
+    el('btn-stop').hidden = false;
+    const bub = this.renderMsg({ role: 'assistant', content: '', agent: this.agentMode ? [] : undefined });
     bub.dataset.streaming = '1';
     bub.dataset.buf = '';
-    bub.innerHTML = '<span class="cursor"></span>';
+    if (this.agentMode) {
+      bub.innerHTML = '<div class="agent-steps"></div><div class="answer"><span class="cursor"></span></div><div class="bridge-note" id="bridge-note"></div>';
+    } else {
+      bub.innerHTML = '<div class="answer"></div><div class="bridge-note" id="bridge-note"></div>';
+      bub.querySelector('.answer').innerHTML = '<span class="cursor"></span>';
+    }
     this.streamingBubble = bub;
     this.scrollDown(true);
 
-    const t0 = Date.now();
-    let r = await window.api.chat(built.messages);
+    // project workspace for agent mode
+    const proj = c.projectId && window.Projects ? Projects.byId(c.projectId) : null;
+    const agentOpts = {
+      workspace: proj ? proj.rootPath : null,
+      session: c.id
+    };
 
-    // auto-retry: if the request still overflowed the context, squeeze and retry once
-    if (!r.ok && /exceeds the available context|context size|too many tokens|prompt too long|maximum context/i.test(r.error || '')) {
-      built = this.buildApiMessages(c, { settings, ctx: st.ctx, squeeze: 0.55 });
-      toast('Context was too long — retrying with a shorter history (your newest messages and documents are kept).');
-      r = await window.api.chat(built.messages);
-    }
+    const r = this.agentMode
+      ? await window.api.agentRun(apiMessages, agentOpts)
+      : await window.api.chat(apiMessages);
 
     // finalize
-    this.setGenerating(false);
+    this.generating = false;
+    this.streamingBubble = null;
+    if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
+    el('btn-send').disabled = false;
+    el('btn-send').style.display = '';
+    el('btn-stop').hidden = true;
+    el('btn-stop').disabled = false;
+    el('btn-stop').textContent = '⏹ Stop';
     bub.dataset.streaming = '0';
 
+    const totalMs = performance.now() - this.sendStartedAt;
+    const genMs = this.firstTokenAt ? performance.now() - this.firstTokenAt : 0;
+    const stats = {
+      tokens: r.tokens || this.tokenCount,
+      firstMs: this.firstTokenAt ? this.firstTokenAt - this.sendStartedAt : 0,
+      ms: totalMs,
+      tps: genMs > 200 && (r.tokens || this.tokenCount) ? Math.round(((r.tokens || this.tokenCount) / genMs) * 1000) : 0,
+      steps: r.steps,
+      toolCalls: r.toolCalls
+    };
+
     if (r.ok) {
-      const secs = Math.max(0.05, (Date.now() - t0) / 1000);
-      const tok = estTokens(r.text || '');
-      const meta = (tok >= 8 && !r.error) ? '⚡ ~' + Math.round(tok / secs) + ' tok/s · ' + (secs < 10 ? secs.toFixed(1) : Math.round(secs)) + 's' : null;
-      c.messages.push({ role: 'assistant', content: r.text || '', stopped: !!r.stopped, finish: r.finish || null, stopNote: r.note || null, meta });
+      let visionNote = '';
+      if (r.visionBridge && r.visionBridge.count) {
+        visionNote = r.visionBridge.count + ' image(s) described via ' + r.visionBridge.model + ' (Vision Bridge)';
+      }
+      const answerHtml = mdToHtml(r.text || '(empty response)');
+      const agentHtml = this.agentMode ? '<div class="agent-steps">' + this.agentCardsHtml(this.agentTrail) + '</div>' : '';
+      const noteHtml = visionNote ? '<div class="bridge-done">' + icon('eye') + esc(visionNote) + '</div>' : '';
+      bub.innerHTML = agentHtml + noteHtml + '<div class="answer">' + answerHtml + '</div>' + this.statsLine(stats, this.agentMode ? this.agentTrail : null);
+      addCopyButtons(bub);
+      c.messages.push({
+        role: 'assistant',
+        content: r.text || '',
+        stopped: !!r.stopped,
+        agent: this.agentMode ? this.agentTrail : undefined,
+        stats: stats,
+        visionNote: visionNote || undefined
+      });
     } else {
+      bub.innerHTML = '<div class="answer">' + mdToHtml('**Error:** ' + r.error) + '</div>' + (this.agentMode ? '<div class="agent-steps">' + this.agentCardsHtml(this.agentTrail) + '</div>' : '');
+      addCopyButtons(bub);
       // keep the error visible in the UI but out of the model's history
-      c.messages.push({ role: 'assistant', content: '⚠️ ' + (r.error || 'generation failed'), error: true });
+      c.messages.push({ role: 'assistant', content: 'Error: ' + r.error, error: true });
     }
-    this.renderChatList();
     this.save();
-    this.renderMessages();   // cached redraw: only the new message gets highlighted
     this.scrollDown();
-  },
-
-  setGenerating(on) {
-    this.generating = on;
-    this.streamingBubble = on ? this.streamingBubble : null;
-    el('btn-send').disabled = on;
-    el('btn-send').style.display = on ? 'none' : '';
-    el('btn-stop').hidden = !on;
-    if (!on) {
-      el('btn-stop').disabled = false;
-      el('btn-stop').textContent = '⏹ Stop';
-    }
-  },
-
-  // Continue: stream MORE text onto the last assistant answer (nothing restarts)
-  async continueLast() {
-    if (this.generating) return;
-    const c = this.conv();
-    if (!c) return;
-    const last = c.messages[c.messages.length - 1];
-    if (!last || last.role !== 'assistant' || last.error || !String(last.content || '').trim()) return;
-    if (!(await this.ensureEngine())) return;
-
-    // history up to and including the partial answer + a strict "keep going" instruction
-    const hist = c.messages.slice(0, c.messages.indexOf(last) + 1).filter(m => !m.error);
-    const settings = await window.api.getSettings();
-    const st = await window.api.llamaStatus();
-    const built = this.buildApiMessages({ messages: hist }, { settings, ctx: st.ctx });
-    built.messages.push({
-      role: 'user',
-      content: 'Continue your previous answer EXACTLY from where it stopped. Do not repeat anything already written, do not start over, do not apologize or explain — output only the seamless continuation (keep the same formatting and language).'
-    });
-
-    // stream into the existing bubble
-    const msgs = el('messages').children;
-    let bub = null;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i].classList.contains('ai')) { bub = msgs[i].querySelector('.bubble'); break; }
-    }
-    if (!bub) { this.renderMessages(); return this.continueLast(); }
-
-    this.setGenerating(true);
-    bub.dataset.streaming = '1';
-    bub.dataset.buf = last.content || '';
-    bub.innerHTML = mdToHtml(bub.dataset.buf, { live: true }) + '<span class="cursor"></span>';
-    this.streamingBubble = bub;
-    this.scrollDown(true);
-
-    const r = await window.api.chat(built.messages, { maxTokens: settings.maxTokens });
-    this.setGenerating(false);
-    bub.dataset.streaming = '0';
-    if (r.ok) {
-      last.content = bub.dataset.buf;   // original text + streamed continuation
-      last.stopped = !!r.stopped;
-      last.finish = r.finish || null;
-      last.stopNote = r.note || null;
-      if (last.stopped) last.meta = null;
-    } else {
-      // generation failed: the original partial answer is untouched
-      toast('Could not continue: ' + (r.error || 'generation failed'), 'err');
-    }
-    this.save();
-    this.renderMessages();
-    this.scrollDown();
-  },
-
-  // Regenerate: drop the last answer and produce a fresh one for the SAME question
-  async regenerate() {
-    if (this.generating) return;
-    const c = this.conv();
-    if (!c) return;
-    const last = c.messages[c.messages.length - 1];
-    if (!last || last.role !== 'assistant') return;
-    c.messages.pop();               // remove old answer
-    this.renderMessages();          // redraw (user question stays)
-    this.save();
-    await this.runGeneration(c);
   },
 
   async stop() {
     if (!this.generating) return;
     el('btn-stop').disabled = true;
-    el('btn-stop').textContent = '⏹ Stopping…';
-    const r = await window.api.chatStop();
+    el('btn-stop').innerHTML = icon('stop') + '<span>Stopping…</span>';
+    const r = this.agentMode ? await window.api.agentStop() : await window.api.chatStop();
     if (!r.ok) {
       // engine already finished (or died) - restore the button state
       el('btn-stop').disabled = false;
-      el('btn-stop').textContent = '⏹ Stop';
+      el('btn-stop').innerHTML = icon('stop') + '<span>Stop</span>';
       if (!this.generating) return;
     }
-    // the pending chat() promise resolves right after the abort with the
+    // the pending chat()/agentRun() promise resolves right after the abort with the
     // partial text; safety net if it never comes:
     setTimeout(() => {
       if (this.generating) {
         el('btn-stop').disabled = false;
-        el('btn-stop').textContent = '⏹ Stop';
+        el('btn-stop').innerHTML = icon('stop') + '<span>Stop</span>';
+        el('btn-send').disabled = false;
+        el('btn-send').style.display = '';
+        this.generating = false;
       }
-    }, 2500);
+    }, 3000);
   }
 };
 window.Chat = Chat;
+
+// ---------- small shared helpers used by chat + projects ----------
+
+function prettyJson(s) {
+  if (typeof s !== 'string') return JSON.stringify(s, null, 2) || '';
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return s; }
+}
+
+// copy buttons on every rendered code block
+function addCopyButtons(scope) {
+  if (!scope || !scope.querySelectorAll) return;
+  for (const pre of scope.querySelectorAll('pre')) {
+    if (pre.querySelector('.copy-btn')) continue;
+    if (pre.classList.contains('ac-args')) continue;
+    const btn = h('button', 'copy-btn', '⧉ Copy');
+    btn.onclick = () => {
+      const text = pre.innerText.replace(/⧉ Copy$/i, '').trim();
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = '✓ Copied';
+        setTimeout(() => { btn.textContent = '⧉ Copy'; }, 1600);
+      }).catch(() => {
+        toast('Clipboard blocked by the system', 'err');
+      });
+    };
+    pre.appendChild(btn);
+  }
+}

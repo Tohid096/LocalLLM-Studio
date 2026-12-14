@@ -2,14 +2,18 @@
 const App = {
   async init() {
     // tab switching
+    const TAB_LABELS = { chat: 'Chat', projects: 'Projects', studio: 'Image Studio', models: 'Models', docs: 'Documents', hardware: 'Hardware', settings: 'Settings' };
     for (const btn of document.querySelectorAll('.nav-item')) {
       btn.onclick = () => {
         for (const b of document.querySelectorAll('.nav-item')) b.classList.remove('active');
         for (const t of document.querySelectorAll('.tab')) t.classList.remove('active');
         btn.classList.add('active');
         el('tab-' + btn.dataset.tab).classList.add('active');
+        const t = el('topbar-title');
+        if (t) t.textContent = TAB_LABELS[btn.dataset.tab] || btn.dataset.tab;
         if (btn.dataset.tab === 'hardware') Hardware.detect();
-        if (btn.dataset.tab === 'projects') Projects.refreshTree();
+        // on narrow windows, picking a tab closes the drawer
+        if (window.UI) UI.closeDrawers();
       };
     }
     // auto-grow textarea
@@ -18,14 +22,19 @@ const App = {
       ta.style.height = 'auto';
       ta.style.height = Math.min(160, ta.scrollHeight) + 'px';
     });
+    // responsive window classes (fluid layout at any window size)
+    this.applyWindowWidth();
+    window.addEventListener('resize', () => this.applyWindowWidth());
     this.renderSettings();
     this.updateBadges();
     window.api.on('llama-status', () => this.updateBadges());
     window.api.on('sd-status', () => this.updateBadges());
-    // the engine restarts a load with fewer GPU layers when Vulkan runs out of memory
-    window.api.on('llama-retry', (d) => {
-      toast('GPU memory ran out — retrying ' + (d.ngl === 0 ? 'on the CPU' : 'with ' + d.ngl + ' GPU layers') + '… (this is automatic)', '');
-    });
+  },
+
+  applyWindowWidth() {
+    const w = window.innerWidth;
+    document.body.classList.toggle('win-narrow', w < 1100);
+    document.body.classList.toggle('win-tiny', w < 900);
   },
 
   async updateBadges() {
@@ -33,7 +42,7 @@ const App = {
     const b1 = el('badge-llm');
     b1.className = 'badge' + (st.running ? ' on' : '');
     b1.querySelector('.badge-txt').textContent = st.running
-      ? 'LLM: ' + (st.model ? st.model.name : 'running') + (st.hasMmproj ? ' 👁' : '')
+      ? 'LLM: ' + (st.model ? st.model.name : 'running') + (st.hasMmproj ? ' · vision' : '')
       : 'LLM off';
     const sst = await window.api.sdStatus();
     const b2 = el('badge-sd');
@@ -52,7 +61,7 @@ const App = {
     gen.appendChild(h('h3', '', 'Generation'));
     gen.appendChild(this.setRow('Temperature', 'temperature', s.temperature, 'number', 'step="0.1" min="0" max="2"'));
     gen.appendChild(this.setRow('Top P', 'topP', s.topP, 'number', 'step="0.05" min="0" max="1"'));
-    gen.appendChild(this.setRow('Max new tokens', 'maxTokens', s.maxTokens, 'number', 'min="64" max="16384" step="64"', 'answer length budget — raise it so long code completes'));
+    gen.appendChild(this.setRow('Max new tokens', 'maxTokens', s.maxTokens, 'number', 'min="0" max="8192"', undefined, '0 = unlimited'));
     gen.appendChild(this.setRow('Document context (chars)', 'docContextChars', s.docContextChars ?? 12000, 'number', 'min="1000" max="200000" step="1000"', 'max characters of attached docs sent to the model'));
     const sp = h('div', 'set-row');
     sp.innerHTML = '<div><label>System prompt</label><div class="sub">Sent with every chat request</div></div>';
@@ -69,9 +78,9 @@ const App = {
     eng.appendChild(this.setRow('Context size', 'ctxSize', s.ctxSize, 'number', 'min="512" max="65536" step="512"', 'tokens of conversation memory'));
     eng.appendChild(this.setRow('CPU threads (0 = auto)', 'threads', s.threads, 'number', 'min="0" max="32"', 'auto = physical cores'));
     const gor = h('div', 'set-row');
-    gor.innerHTML = '<div><label>GPU offload</label><div class="sub">Vulkan iGPU acceleration</div></div>';
+    gor.innerHTML = '<div><label>GPU offload</label><div class="sub">GPU acceleration (Vulkan / CUDA)</div></div>';
     const gsel = document.createElement('select');
-    for (const [v, t] of [['auto', 'Auto (iGPU if present)'], ['cpu', 'CPU only'], ['vulkan', 'Force Vulkan device']]) {
+    for (const [v, t] of [['auto', 'Auto (best GPU, picks the dGPU)'], ['cpu', 'CPU only'], ['vulkan', 'Force a specific GPU']]) {
       const o = document.createElement('option'); o.value = v; o.textContent = t;
       if (s.gpuOffload === v) o.selected = true;
       gsel.appendChild(o);
@@ -87,17 +96,7 @@ const App = {
     vl.innerHTML = '<div><label>Vulkan device</label><div class="sub">when “Force Vulkan”</div></div>';
     vl.id = 'vulkan-device-row';
     eng.appendChild(vl);
-    eng.appendChild(this.setRow('Offload layers (99 = all)', 'offloadLayers', s.offloadLayers, 'number', 'min="0" max="99"', 'auto-falls back to fewer layers when GPU memory is full'));
-    const tune = h('div', 'set-row');
-    tune.innerHTML = '<div><label>GPU auto-tuning memory</label><div class="sub">remembers the layer count that fit for each model</div></div>';
-    const tb = h('button', 'btn btn-sm', '↺ Reset');
-    tb.title = 'Forget the remembered GPU layer counts — the next load tries full GPU offload again (use after freeing GPU memory)';
-    tb.onclick = async () => {
-      await window.api.setSettings({ nglMemo: {} });
-      toast('GPU auto-tune reset — the next model load will try full GPU offload again', 'ok');
-    };
-    tune.appendChild(tb);
-    eng.appendChild(tune);
+    eng.appendChild(this.setRow('Offload layers (99 = all)', 'offloadLayers', s.offloadLayers, 'number', 'min="0" max="99"'));
     box.appendChild(eng);
 
     const sd = h('div', 'card');
@@ -116,12 +115,77 @@ const App = {
     sd.appendChild(this.setRow('Threads (0 = auto)', 'sdThreads', s.sdThreads, 'number', 'min="0" max="32"'));
     box.appendChild(sd);
 
+    const va = h('div', 'card');
+    va.appendChild(h('h3', '', 'Vision & Agent'));
+    // vision bridge toggle
+    const vbr = h('div', 'set-row');
+    vbr.innerHTML = '<div><label>Vision bridge</label><div class="sub">let ANY chat model “see” images — the vision engine describes them for it</div></div>';
+    const vchk = document.createElement('input');
+    vchk.type = 'checkbox';
+    vchk.checked = s.visionBridge !== false;
+    vchk.style.width = '18px';
+    vchk.style.height = '18px';
+    vchk.onchange = () => { window.api.setSettings({ visionBridge: vchk.checked }); toast(vchk.checked ? 'Vision bridge ON — attach images with any model' : 'Vision bridge off'); };
+    vbr.appendChild(vchk);
+    va.appendChild(vbr);
+    // Mirage engine status row
+    const mrow = h('div', 'set-row');
+    mrow.innerHTML = '<div><label>Mirage vision engine</label><div class="sub">built-in, 22 MB · scene understanding, OCR, objects</div></div>';
+    mrow.id = 'mirage-status-row';
+    va.appendChild(mrow);
+    window.api.mirageStatus().then(ms => {
+      const row = el('mirage-status-row');
+      if (!row) return;
+      const tag = document.createElement('span');
+      if (ms.installed) {
+        tag.className = 'chip good';
+        tag.textContent = ms.loaded ? 'loaded' : 'installed (loads on first image)';
+      } else {
+        tag.className = 'chip';
+        tag.textContent = 'not installed — Models → Vision';
+      }
+      row.appendChild(tag);
+    });
+    // bridge model picker
+    const vmod = h('div', 'set-row');
+    vmod.innerHTML = '<div><label>Bridge vision model</label><div class="sub">used to describe images · Mirage needs no extra engine process</div></div>';
+    const vsel = document.createElement('select');
+    const auto = document.createElement('option');
+    auto.value = ''; auto.textContent = 'auto (Mirage when installed)';
+    vsel.appendChild(auto);
+    window.api.modelsList().then(list => {
+      const mirage = (list.vision || []).find(m => m.kind === 'cactus');
+      if (mirage) {
+        const o = document.createElement('option');
+        o.value = 'mirage'; o.textContent = 'Mirage — built-in vision engine (recommended)';
+        if (s.visionBridgeModel === 'mirage') o.selected = true;
+        vsel.appendChild(o);
+      }
+      const opts = [...(list.vision || []).filter(m => m.installed && m.kind !== 'cactus'), ...(list.custom || []).filter(m => m.category === 'vision' && m.mmprojPath)];
+      if (!opts.length && !mirage) {
+        const o = document.createElement('option');
+        o.value = ''; o.textContent = 'none installed yet (Models → Vision)';
+        vsel.appendChild(o);
+      }
+      for (const m of opts) {
+        const o = document.createElement('option');
+        o.value = m.id; o.textContent = m.name || m.id;
+        if (m.id === s.visionBridgeModel) o.selected = true;
+        vsel.appendChild(o);
+      }
+    });
+    vsel.onchange = () => window.api.setSettings({ visionBridgeModel: vsel.value });
+    vmod.appendChild(vsel);
+    va.appendChild(vmod);
+    va.appendChild(this.setRow('Agent steps', 'agentMaxSteps', s.agentMaxSteps ?? 16, 'number', 'min="1" max="64"', 'max tool-use steps per agent turn (long tasks need more)'));
+    box.appendChild(va);
+
     const paths = h('div', 'card');
     paths.appendChild(h('h3', '', 'Storage'));
     const p = await window.api.paths();
     paths.appendChild(this.row('Models', p.models));
     paths.appendChild(this.row('Generated images', p.pictures));
-    const ob = h('button', 'btn btn-block', '📂 Open pictures folder');
+    const ob = h('button', 'btn btn-block', icon('folder-open') + '<span>Open pictures folder</span>');
     ob.onclick = () => window.api.openFolder(p.pictures);
     paths.appendChild(ob);
     box.appendChild(paths);
@@ -186,3 +250,5 @@ window.addEventListener('DOMContentLoaded', async () => {
   await Docs.init();
   await Hardware.init();
 });
+
+window.App = App;

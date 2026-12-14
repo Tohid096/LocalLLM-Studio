@@ -1,0 +1,20 @@
+Apache-2.0 NOTICE - Cactus Compute engine
+===========================================
+
+The files in this directory are prebuilt engine archives from the
+"Cactus-Compute/cactus" repository on Hugging Face
+(https://huggingface.co/Cactus-Compute/cactus, release 4.1.4, Apache-2.0,
+Copyright Cactus Compute, Inc.):
+
+  libcactus-win.a    statically linked into LocalLLM-Studio.exe (x86_64,
+                     UCRT, llvm-mingw toolchain) - provides the Mirage
+                     vision engine (cactus_load / cactus_describe C API).
+  libcactus-linux.a  same engine, Linux x86_64 build (used for local dev
+                     builds and tests only; not shipped to users).
+  cactus.h           the public C API header of the engine.
+
+The Mirage model weights (mirage.cact, 21.6 MB, also Apache-2.0) are
+downloaded on demand from https://huggingface.co/Cactus-Compute/mirage
+via the app's Models tab - they are not part of this source archive.
+
+No modifications were made to these binaries.
