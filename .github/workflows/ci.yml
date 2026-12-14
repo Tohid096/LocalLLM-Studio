@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    name: Syntax & structure check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Syntax-check the renderer (app JS only)
+        run: |
+          set -e
+          find renderer/js -name '*.js' -print0 | xargs -0 -n1 node --check
+          echo "All renderer JS files parse cleanly"
+
+      - name: Validate JSON config
+        run: |
+          set -e
+          node -e "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json')); console.log('tauri.conf.json OK')"
+          node -e "JSON.parse(require('fs').readFileSync('src-tauri/capabilities/default.json')); console.log('capabilities OK')"
+
+      - name: Repo layout sanity
+        run: |
+          set -e
+          test -f renderer/index.html
+          test -f renderer/vendor/pdf.min.js
+          test -f renderer/vendor/katex.min.js
+          test -f renderer/js/bridge.js
+          test -f src-tauri/Cargo.toml
+          test -f src-tauri/src/main.rs
+          test -f src-tauri/engine/cactus.h
+          test -f scripts/get-engines.ps1
+          test -f LICENSE
+          echo "Layout OK"
+
+      - name: Screenshots present (used by README.md)
+        run: |
+          set -e
+          for f in cover chat chat-vision agent projects image-studio models \
+                   documents hardware settings responsive; do
+            test -s "screenshots/$f.png"
+          done
+          echo "All 11 screenshots present"
